@@ -80,6 +80,8 @@ final class DockController: NSObject {
         category: "dock"
     )
 
+    private let finderBundleID = "com.apple.finder"
+
     private let excludedBundleIDs: Set<String> = [
         "com.apple.dock",
         "com.apple.systemuiserver",
@@ -230,6 +232,11 @@ final class DockController: NSObject {
 
     private func shouldLeaveRestoreToSystem(_ app: NSRunningApplication) -> Bool {
         if app.isHidden { return true }
+        // Finder never quits and owns the desktop. With no real windows open,
+        // a Dock click should let Finder open a window instead of tucking it.
+        if app.bundleIdentifier == finderBundleID, let windows = appWindows(app), windows.isEmpty {
+            return true
+        }
         if AppModel.shared.actionMode == .minimize && allWindowsMinimized(app) {
             return true
         }
@@ -270,11 +277,7 @@ final class DockController: NSObject {
     }
 
     private func minimize(_ app: NSRunningApplication) -> Bool {
-        let element = AXUIElementCreateApplication(app.processIdentifier)
-        var windowsRaw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXWindowsAttribute as CFString, &windowsRaw) == .success,
-              let windows = windowsRaw as? [AXUIElement],
-              !windows.isEmpty else {
+        guard let windows = appWindows(app), !windows.isEmpty else {
             logger.info("minimize found no windows; using application hide")
             return app.hide()
         }
@@ -289,11 +292,7 @@ final class DockController: NSObject {
     /// True only when every listed window reports minimized. Unknown window
     /// state returns false so TapDock still tucks the app away.
     private func allWindowsMinimized(_ app: NSRunningApplication) -> Bool {
-        let element = AXUIElementCreateApplication(app.processIdentifier)
-        var windowsRaw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXWindowsAttribute as CFString, &windowsRaw) == .success,
-              let windows = windowsRaw as? [AXUIElement],
-              !windows.isEmpty else {
+        guard let windows = appWindows(app), !windows.isEmpty else {
             return false
         }
         for window in windows {
@@ -302,6 +301,24 @@ final class DockController: NSObject {
             if (minimizedRaw as? Bool) != true { return false }
         }
         return true
+    }
+
+    /// The app's real windows. Finder lists its desktop in AXWindows as an
+    /// AXScrollArea that can never be minimized; counting it made Finder look
+    /// "not fully minimized" forever, so a restoring Dock click was followed by
+    /// another minimize. Returns nil when the window list cannot be read.
+    private func appWindows(_ app: NSRunningApplication) -> [AXUIElement]? {
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        var windowsRaw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXWindowsAttribute as CFString, &windowsRaw) == .success,
+              let windows = windowsRaw as? [AXUIElement] else {
+            return nil
+        }
+        return windows.filter { window in
+            var roleRaw: CFTypeRef?
+            AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &roleRaw)
+            return (roleRaw as? String) == (kAXWindowRole as String)
+        }
     }
 
     private func dockItem(at cocoaPoint: CGPoint) -> AXUIElement? {
