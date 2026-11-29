@@ -63,8 +63,8 @@ That produces an arm64 `dist/TapDock.app`, ad-hoc signed with `codesign --force 
 
 ```bash
 ./scripts/build.sh --universal          # arm64 + x86_64
-./scripts/build.sh --zip                # dist/TapDock-0.1.0-arm64.zip
-./scripts/build.sh --universal --zip    # dist/TapDock-0.1.0-universal.zip
+./scripts/build.sh --zip                # dist/TapDock-0.1.1-arm64.zip
+./scripts/build.sh --universal --zip    # dist/TapDock-0.1.1-universal.zip
 ```
 
 `--release` is the same as `--zip`.
