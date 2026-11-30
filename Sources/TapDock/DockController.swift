@@ -122,7 +122,13 @@ final class DockController: NSObject {
         // MainActor-isolated. assumeIsolated is the bridge, and it does not escape.
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { event in
             MainActor.assumeIsolated {
+                // Read the front app's window state first, from WindowServer.
+                // With Tap to Click the Dock restores a minimized window within
+                // ~20 ms; an Accessibility query to the app then blocks until
+                // the restore finishes and reports the window as already open.
+                let snapshot = DockController.shared.frontSnapshot()
                 DockController.shared.handleGlobalClick(
+                    snapshot: snapshot,
                     clickCount: event.clickCount,
                     mouseLocation: NSEvent.mouseLocation
                 )
@@ -156,10 +162,38 @@ final class DockController: NSObject {
         lastAppActivatedAt = Date()
     }
 
-    private func handleGlobalClick(clickCount: Int, mouseLocation: CGPoint) {
+    /// Front app and whether it had a normal window on screen at mouse-down.
+    struct FrontSnapshot {
+        let app: NSRunningApplication
+        let hasWindowOnScreen: Bool
+    }
+
+    fileprivate func frontSnapshot() -> FrontSnapshot? {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        return FrontSnapshot(app: front, hasWindowOnScreen: hasWindowOnScreen(front.processIdentifier))
+    }
+
+    /// WindowServer's view, so it never waits on a busy app. Minimized,
+    /// hidden and other-Space windows are off screen; Finder's desktop is
+    /// not a layer-0 window. No Screen Recording permission is needed.
+    private func hasWindowOnScreen(_ pid: pid_t) -> Bool {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return true
+        }
+        return list.contains { info in
+            (info[kCGWindowOwnerPID as String] as? Int) == Int(pid)
+                && (info[kCGWindowLayer as String] as? Int) == 0
+                && ((info[kCGWindowAlpha as String] as? Double) ?? 1) > 0
+        }
+    }
+
+    private func handleGlobalClick(snapshot: FrontSnapshot?, clickCount: Int, mouseLocation: CGPoint) {
         guard AppModel.shared.isEnabled else { return }
+        guard let snapshot else { return }
+        let front = snapshot.app
+        guard canTuck(front) else { return }
         guard let item = dockItem(at: mouseLocation) else { return }
-        guard let front = NSWorkspace.shared.frontmostApplication, canTuck(front) else { return }
         guard dockItem(item, matches: front) else { return }
 
         let now = Date()
@@ -185,7 +219,7 @@ final class DockController: NSObject {
         // Hidden apps and fully minimized windows should come back, not tuck
         // away again. The Dock click itself performs that restore. Marking the
         // action time keeps a trackpad's extra click from undoing it.
-        if shouldLeaveRestoreToSystem(front) {
+        if shouldLeaveRestoreToSystem(front, hasWindowOnScreen: snapshot.hasWindowOnScreen) {
             lastDockActionAt = now
             logger.info("dock click left to the system so the app can show or restore")
             return
@@ -223,21 +257,21 @@ final class DockController: NSObject {
             return
         }
         guard let app = NSRunningApplication(processIdentifier: pid), canTuck(app) else { return }
-        if shouldLeaveRestoreToSystem(app) {
+        // Window state was judged at mouse-down. Re-reading it now would see a
+        // window the Dock has just restored and tuck it straight back.
+        if app.isHidden {
             logger.info("dock re-click aborted: the app is already tucked away")
             return
         }
         performAction(on: app)
     }
 
-    private func shouldLeaveRestoreToSystem(_ app: NSRunningApplication) -> Bool {
+    private func shouldLeaveRestoreToSystem(_ app: NSRunningApplication, hasWindowOnScreen: Bool) -> Bool {
         if app.isHidden { return true }
-        // Finder never quits and owns the desktop. With no real windows open,
-        // a Dock click should let Finder open a window instead of tucking it.
-        if app.bundleIdentifier == finderBundleID, let windows = appWindows(app), windows.isEmpty {
-            return true
-        }
-        if AppModel.shared.actionMode == .minimize && allWindowsMinimized(app) {
+        // Nothing on screen at mouse-down: every window is minimized, or Finder
+        // has none open. The Dock click restores or opens one; let it.
+        // Finder never quits and owns the desktop, so this applies in either mode.
+        if !hasWindowOnScreen && (AppModel.shared.actionMode == .minimize || app.bundleIdentifier == finderBundleID) {
             return true
         }
         return false
@@ -287,20 +321,6 @@ final class DockController: NSObject {
             if error == .success { any = true }
         }
         return any
-    }
-
-    /// True only when every listed window reports minimized. Unknown window
-    /// state returns false so TapDock still tucks the app away.
-    private func allWindowsMinimized(_ app: NSRunningApplication) -> Bool {
-        guard let windows = appWindows(app), !windows.isEmpty else {
-            return false
-        }
-        for window in windows {
-            var minimizedRaw: CFTypeRef?
-            AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimizedRaw)
-            if (minimizedRaw as? Bool) != true { return false }
-        }
-        return true
     }
 
     /// The app's real windows. Finder lists its desktop in AXWindows as an
