@@ -24,7 +24,7 @@ enum AppInfo {
 
     static var shortVersion: String {
         let value = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        return (value?.isEmpty == false) ? value! : "0.1.1"
+        return (value?.isEmpty == false) ? value! : "0.1.2"
     }
 
     static var versionBadge: String { "v\(shortVersion)" }
